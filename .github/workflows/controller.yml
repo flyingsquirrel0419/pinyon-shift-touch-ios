@@ -1,0 +1,19 @@
+name: Controller tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  controller:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Fetch pinned iOS port source
+        run: |
+          git init ios-port
+          git -C ios-port fetch --depth=1 https://github.com/Wahadinho/Forza-Horizon-x360-Native-iOS-Port.git f175614da3da0ef8a2cd030cea31cfaa395023a3
+          git -C ios-port checkout --detach FETCH_HEAD
+      - name: Apply patch and exercise touch and storage behavior
+        run: |
+          git -C ios-port apply --check ../controller-editor.patch
+          git -C ios-port apply ../controller-editor.patch
+          bash tests/run.sh ios-port

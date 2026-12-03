@@ -1,0 +1,520 @@
+diff --git a/src/pinyon_shift_app.cpp b/src/pinyon_shift_app.cpp
+index fc3f2b4..4c7d5b9 100644
+--- a/src/pinyon_shift_app.cpp
++++ b/src/pinyon_shift_app.cpp
+@@ -1159,6 +1159,7 @@ bool PinyonShiftApp::EnsureHostUi() {
+   }
+   if (REXCVAR_GET(pinyon_shift_touch_controls)) {
+     auto& pad = pinyon_shift::ui::TouchPad::Get();
++    pad.SetLayoutPath(g_user_data_root / "touch-layout.txt");
+     window()->AddInputListener(&pad, 0);
+     pad.SetChangedCallback([this] {
+       if (window()) {
+@@ -1176,7 +1177,7 @@ bool PinyonShiftApp::EnsureHostUi() {
+       for (const auto& shape : pad.Shapes(float(window()->GetActualPhysicalWidth()),
+                                           float(window()->GetActualPhysicalHeight()))) {
+         discs.push_back({shape.x, shape.y, shape.radius, shape.stick ? "" : shape.label,
+-                         shape.pressed && !shape.stick});
++                         shape.pressed && !shape.stick, shape.label == "EDIT"});
+         if (shape.stick) {
+           discs.push_back({shape.stick_x, shape.stick_y, shape.radius * 0.45f, "",
+                            shape.pressed});
+diff --git a/src/ui/hostui/host_ui.cpp b/src/ui/hostui/host_ui.cpp
+index 5d3485a..4ca973c 100644
+--- a/src/ui/hostui/host_ui.cpp
++++ b/src/ui/hostui/host_ui.cpp
+@@ -889,7 +889,19 @@ void HostUi::DrawOverlay(rex::ui::UIDrawContext& context) {
+   for (const auto& disc : discs) {
+     DrawDisc(disc.x, disc.y, disc.radius, disc.pressed ? Rgba(255, 255, 255, 120)
+                                                        : Rgba(255, 255, 255, 45));
+-    if (!disc.label.empty()) {
++    if (disc.pencil) {
++      if (disc.pressed) {
++        DrawDisc(disc.x, disc.y, disc.radius, Rgba(255, 218, 58, 245));
++        DrawDisc(disc.x, disc.y, disc.radius * .84f, Rgba(36, 36, 36, 255));
++      }
++      for (int i = -4; i <= 4; ++i) {
++        const float offset = disc.radius * .08f * i;
++        DrawDisc(disc.x + offset, disc.y - offset, disc.radius * .105f,
++                 Rgba(255, 255, 255, 230));
++      }
++      DrawDisc(disc.x - disc.radius * .38f, disc.y + disc.radius * .38f,
++               disc.radius * .065f, Rgba(255, 255, 255, 230));
++    } else if (!disc.label.empty()) {
+       // Labels in title units: the canvas maps them back to these pixels.
+       const float size = std::max(14.0f, disc.radius / canvas_.scale * 0.55f);
+       DrawText(Face::kLabel, size, disc.label, (disc.x - canvas_.x) / canvas_.scale,
+diff --git a/src/ui/hostui/host_ui.h b/src/ui/hostui/host_ui.h
+index 83c36a3..9afbcaa 100644
+--- a/src/ui/hostui/host_ui.h
++++ b/src/ui/hostui/host_ui.h
+@@ -117,6 +117,7 @@ class HostUi final : public rex::ui::UIDrawer, public rex::ui::WindowInputListen
+     float x = 0.0f, y = 0.0f, radius = 0.0f;
+     std::string label;
+     bool pressed = false;
++    bool pencil = false;
+   };
+   void SetOverlaySource(std::function<std::vector<OverlayDisc>()> source) {
+     overlay_source_ = std::move(source);
+diff --git a/src/ui/touch_pad.cpp b/src/ui/touch_pad.cpp
+index 01a052d..c61b7c8 100644
+--- a/src/ui/touch_pad.cpp
++++ b/src/ui/touch_pad.cpp
+@@ -2,6 +2,9 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <fstream>
++#include <iomanip>
++#include <locale>
+ 
+ #include <rex/logging.h>
+ #include <rex/ui/ui_event.h>
+@@ -18,7 +21,8 @@ constexpr DeviceId kTouchDevice = static_cast<DeviceId>(0x54434850);  // TCHP
+ // Hidden this long after the last touch: a controller player never sees it.
+ constexpr auto kVisibleAfterTouch = std::chrono::seconds(20);
+ // The stick's travel, as a fraction of the window height.
+-constexpr float kStickTravel = 0.11f;
++constexpr float kStickTravel = .11f;
++constexpr float kMinRadius = .035f, kMaxRadius = .18f, kDeadZone = .10f;
+ 
+ class TouchPadDriver final : public rex::input::InputDriver {
+  public:
+@@ -56,6 +60,8 @@ class TouchPadDriver final : public rex::input::InputDriver {
+       out->gamepad.right_trigger = UINT8_MAX;
+       out->gamepad.thumb_lx = INT16_MAX;
+       out->gamepad.thumb_ly = INT16_MAX;
++      out->gamepad.thumb_rx = INT16_MAX;
++      out->gamepad.thumb_ry = INT16_MAX;
+     }
+     return X_ERROR_SUCCESS;
+   }
+@@ -78,23 +84,126 @@ TouchPad& TouchPad::Get() {
+   return pad;
+ }
+ 
+-const std::vector<TouchPad::Layout>& TouchPad::Controls() {
+-  // Thumb reach on a landscape phone or handheld: throttle under the right
+-  // thumb with brake beside it, the face buttons above, the stick anywhere
+-  // in the lower left (its centre is where the finger lands).
+-  static const std::vector<Layout> controls = {
+-      {Control::kThrottle, "RT", 0.905f, 0.78f, 0.13f},
+-      {Control::kBrake, "LT", 0.745f, 0.84f, 0.10f},
+-      {Control::kA, "A", 0.83f, 0.52f, 0.075f},
+-      {Control::kB, "B", 0.93f, 0.43f, 0.075f},
+-      {Control::kX, "X", 0.73f, 0.43f, 0.075f},
+-      {Control::kY, "Y", 0.83f, 0.34f, 0.075f},
+-      {Control::kLeftBumper, "LB", 0.07f, 0.20f, 0.075f},
+-      {Control::kRightBumper, "RB", 0.93f, 0.20f, 0.075f},
+-      {Control::kBack, "BACK", 0.40f, 0.08f, 0.06f},
+-      {Control::kStart, "START", 0.60f, 0.08f, 0.06f},
++const std::vector<TouchPad::Layout>& TouchPad::Defaults() {
++  static const std::vector<Layout> rows = {
++      {Control::kThrottle, "RT", .90f, .13f, .095f},
++      {Control::kBrake, "LT", .10f, .13f, .095f},
++      {Control::kLeftBumper, "LB", .20f, .12f, .068f},
++      {Control::kRightBumper, "RB", .80f, .12f, .068f},
++      {Control::kA, "A", .84f, .84f, .071f}, {Control::kB, "B", .93f, .71f, .071f},
++      {Control::kX, "X", .75f, .71f, .071f}, {Control::kY, "Y", .84f, .58f, .071f},
++      {Control::kBack, "BACK", .43f, .11f, .051f},
++      {Control::kStart, "START", .57f, .11f, .051f},
++      {Control::kL3, "L3", .09f, .90f, .052f}, {Control::kR3, "R3", .68f, .90f, .052f},
++      {Control::kUp, "^", .30f, .17f, .041f}, {Control::kDown, "V", .30f, .34f, .041f},
++      {Control::kLeft, "<", .25f, .255f, .041f},
++      {Control::kRight, ">", .35f, .255f, .041f},
++      {Control::kStick, "L", .19f, .68f, kStickTravel},
++      {Control::kRightStick, "R", .66f, .73f, kStickTravel},
+   };
+-  return controls;
++  return rows;
++}
++
++const std::vector<TouchPad::Layout>& TouchPad::EditorControls() {
++  static const std::vector<Layout> rows = {
++      {Control::kEdit, "EDIT", .50f, .235f, .045f},
++      {Control::kSmaller, "-", .355f, .50f, .053f},
++      {Control::kLarger, "+", .445f, .50f, .053f},
++      {Control::kReset, "RESET", .545f, .50f, .056f},
++      {Control::kSave, "SAVE", .65f, .50f, .056f},
++  };
++  return rows;
++}
++
++void TouchPad::SetLayoutPath(std::filesystem::path path) {
++  std::lock_guard lock(mutex_);
++  layout_path_ = std::move(path);
++  controls_ = Defaults();
++  std::ifstream in(layout_path_);
++  in.imbue(std::locale::classic());
++  std::string version;
++  if (!(in >> version) || version != "PSTOUCH1") return;
++  auto loaded = Defaults();
++  for (auto& row : loaded) {
++    unsigned id = 0;
++    if (!(in >> id >> row.x >> row.y >> row.radius) || id != unsigned(row.control) ||
++        !std::isfinite(row.x) || !std::isfinite(row.y) || !std::isfinite(row.radius) ||
++        row.x < 0 || row.x > 1 || row.y < 0 || row.y > 1 ||
++        row.radius < kMinRadius || row.radius > kMaxRadius) return;
++  }
++  char extra = 0;
++  if (!(in >> extra) && in.eof()) controls_ = std::move(loaded);
++}
++
++bool TouchPad::SaveLayout() const {
++  if (layout_path_.empty()) return false;
++  std::error_code error;
++  if (!layout_path_.parent_path().empty()) {
++    std::filesystem::create_directories(layout_path_.parent_path(), error);
++    if (error) return false;
++  }
++  auto temp = layout_path_;
++  temp += ".tmp";
++  std::ofstream out(temp, std::ios::trunc);
++  out.imbue(std::locale::classic());
++  out << "PSTOUCH1\n" << std::setprecision(9);
++  for (const auto& row : controls_) {
++    out << unsigned(row.control) << ' ' << row.x << ' ' << row.y << ' ' << row.radius << '\n';
++  }
++  out.close();
++  if (out) std::filesystem::rename(temp, layout_path_, error);
++  if (out && !error) return true;
++  std::filesystem::remove(temp, error);
++  return false;
++}
++
++TouchPad::Layout* TouchPad::Find(Control control) {
++  auto it = std::find_if(controls_.begin(), controls_.end(),
++                         [&](const auto& row) { return row.control == control; });
++  return it == controls_.end() ? nullptr : &*it;
++}
++
++void TouchPad::Clamp(Layout& row) const {
++  const float sw = std::max(1.0f, width_ - safe_left_ - safe_right_);
++  const float sh = std::max(1.0f, height_ - safe_top_ - safe_bottom_);
++  const float mx = std::min(.49f, row.radius * height_ / sw);
++  const float my = std::min(.49f, row.radius * height_ / sh);
++  row.x = std::clamp(row.x, mx, 1.0f - mx);
++  row.y = std::clamp(row.y, my, 1.0f - my);
++}
++
++void TouchPad::EditorDown(Control control, uint32_t id) {
++  if (control == Control::kEdit) {
++    if (!editing_) {
++      editing_ = true;
++      save_failed_ = false;
++      selected_ = Control::kNone;
++      fingers_.clear();
++      drag_.reset();
++    }
++  } else if (control == Control::kSave) {
++    save_failed_ = !SaveLayout();
++    if (!save_failed_) {
++      editing_ = false;
++      selected_ = Control::kNone;
++      drag_.reset();
++      fingers_.clear();
++    }
++  } else if (control == Control::kReset) {
++    controls_ = Defaults();
++    selected_ = Control::kNone;
++    drag_.reset();
++    fingers_.clear();
++  } else if (control == Control::kSmaller || control == Control::kLarger) {
++    if (auto* row = Find(selected_)) {
++      row->radius = std::clamp(row->radius + (control == Control::kLarger ? .01f : -.01f),
++                               kMinRadius, kMaxRadius);
++      Clamp(*row);
++    }
++  } else if (!drag_ && Find(control)) {
++    selected_ = control;
++    drag_ = id;
++  }
+ }
+ 
+ std::unique_ptr<rex::input::InputDriver> TouchPad::CreateDriver() {
+@@ -115,6 +224,7 @@ void TouchPad::SetSuspended(bool suspended) {
+     suspended_ = suspended;
+     if (suspended) {
+       fingers_.clear();  // the menus take over; nothing stays held
++      drag_.reset();
+     }
+   }
+   Changed();
+@@ -126,14 +236,24 @@ void TouchPad::Place(const Layout& control, float width, float height, float& x,
+   // camera cutout or a rounded corner.
+   const float safe_width = std::max(1.0f, width - safe_left_ - safe_right_);
+   const float safe_height = std::max(1.0f, height - safe_top_ - safe_bottom_);
+-  x = safe_left_ + control.x * safe_width;
+-  y = safe_top_ + control.y * safe_height;
++  const float mx = std::min(.49f, control.radius * height / safe_width);
++  const float my = std::min(.49f, control.radius * height / safe_height);
++  x = safe_left_ + std::clamp(control.x, mx, 1.0f - mx) * safe_width;
++  y = safe_top_ + std::clamp(control.y, my, 1.0f - my) * safe_height;
+ }
+ 
+ TouchPad::Control TouchPad::Hit(float x, float y, float width, float height) const {
+   Control best = Control::kNone;
+   float best_distance = 0.0f;
+-  for (const Layout& control : Controls()) {
++  for (const auto& tool : EditorControls()) {
++    if (!editing_ && tool.control != Control::kEdit) continue;
++    float tx, ty;
++    Place(tool, width, height, tx, ty);
++    if (std::hypot(x - tx, y - ty) <= tool.radius * height) return tool.control;
++  }
++  for (const auto& control : controls_) {
++    if (!editing_ && (control.control == Control::kStick ||
++                      control.control == Control::kRightStick)) continue;
+     float control_x, control_y;
+     Place(control, width, height, control_x, control_y);
+     const float dx = x - control_x;
+@@ -146,8 +266,16 @@ TouchPad::Control TouchPad::Hit(float x, float y, float width, float height) con
+       best_distance = distance;
+     }
+   }
+-  if (best == Control::kNone && x < width * 0.45f && y > height * 0.35f) {
+-    return Control::kStick;
++  if (!editing_ && best == Control::kNone) {
++    // After checking buttons, a moved stick's home circle can also start a drag.
++    for (const auto& row : controls_) {
++      if (row.control != Control::kStick && row.control != Control::kRightStick) continue;
++      float sx, sy;
++      Place(row, width, height, sx, sy);
++      if (std::hypot(x - sx, y - sy) <= row.radius * height) return row.control;
++    }
++    if (x < width * .47f && y > height * .35f) return Control::kStick;
++    if (x > width * .52f && y > height * .30f) return Control::kRightStick;
+   }
+   return best;
+ }
+@@ -184,6 +312,15 @@ void TouchPad::OnTouchEvent(rex::ui::TouchEvent& e) {
+       case rex::ui::TouchEvent::Action::kDown: {
+         Finger finger;
+         finger.control = Hit(e.x(), e.y(), width, height);
++        if (editing_ || finger.control == Control::kEdit) {
++          EditorDown(finger.control, e.pointer_id());
++          if (!editing_ || drag_ != e.pointer_id()) break;
++        } else if ((finger.control == Control::kStick || finger.control == Control::kRightStick) &&
++                   std::any_of(fingers_.begin(), fingers_.end(), [&](const auto& pair) {
++                     return pair.second.control == finger.control;
++                   })) {
++          break;
++        }
+         finger.origin_x = finger.x = e.x();
+         finger.origin_y = finger.y = e.y();
+         fingers_[e.pointer_id()] = finger;
+@@ -192,6 +329,13 @@ void TouchPad::OnTouchEvent(rex::ui::TouchEvent& e) {
+       case rex::ui::TouchEvent::Action::kMove: {
+         auto it = fingers_.find(e.pointer_id());
+         if (it != fingers_.end()) {
++          if (editing_ && drag_ == e.pointer_id()) {
++            if (auto* row = Find(selected_)) {
++              row->x += (e.x() - it->second.x) / std::max(1.0f, width_ - safe_left_ - safe_right_);
++              row->y += (e.y() - it->second.y) / std::max(1.0f, height_ - safe_top_ - safe_bottom_);
++              Clamp(*row);
++            }
++          }
+           it->second.x = e.x();
+           it->second.y = e.y();
+         }
+@@ -199,6 +343,7 @@ void TouchPad::OnTouchEvent(rex::ui::TouchEvent& e) {
+       }
+       case rex::ui::TouchEvent::Action::kUp:
+       case rex::ui::TouchEvent::Action::kCancel:
++        if (drag_ == e.pointer_id()) drag_.reset();
+         fingers_.erase(e.pointer_id());
+         break;
+     }
+@@ -219,25 +364,37 @@ void TouchPad::Changed() {
+ 
+ bool TouchPad::Visible() const {
+   std::lock_guard lock(mutex_);
+-  return !suspended_ && last_touch_ != std::chrono::steady_clock::time_point{} &&
+-         std::chrono::steady_clock::now() - last_touch_ < kVisibleAfterTouch;
++  return !suspended_ && (editing_ || (last_touch_ != std::chrono::steady_clock::time_point{} &&
++         std::chrono::steady_clock::now() - last_touch_ < kVisibleAfterTouch));
+ }
+ 
+ rex::input::X_INPUT_GAMEPAD TouchPad::State() const {
+   rex::input::X_INPUT_GAMEPAD pad = {};
+   std::lock_guard lock(mutex_);
+-  if (suspended_) {
++  if (suspended_ || editing_) {
+     return pad;
+   }
+   uint16_t buttons = 0;
+   for (const auto& [id, finger] : fingers_) {
+     switch (finger.control) {
+-      case Control::kStick: {
+-        const float travel = std::max(1.0f, kStickTravel * height_);
+-        const float x = std::clamp((finger.x - finger.origin_x) / travel, -1.0f, 1.0f);
+-        const float y = std::clamp((finger.y - finger.origin_y) / travel, -1.0f, 1.0f);
+-        pad.thumb_lx = int16_t(x * 32767.0f);
+-        pad.thumb_ly = int16_t(-y * 32767.0f);
++      case Control::kStick:
++      case Control::kRightStick: {
++        const auto it = std::find_if(controls_.begin(), controls_.end(),
++                       [&](const auto& row) { return row.control == finger.control; });
++        const float radius = it == controls_.end() ? kStickTravel : it->radius;
++        const float travel = std::max(1.0f, radius * height_);
++        const float dx = (finger.x - finger.origin_x) / travel;
++        const float dy = (finger.y - finger.origin_y) / travel;
++        const float mag = std::hypot(dx, dy);
++        const float scale = mag > kDeadZone
++            ? std::clamp((mag - kDeadZone) / (1.0f - kDeadZone), 0.0f, 1.0f) / mag : 0.0f;
++        const int16_t x = int16_t(dx * scale * 32767.0f);
++        const int16_t y = int16_t(-dy * scale * 32767.0f);
++        if (finger.control == Control::kRightStick) {
++          pad.thumb_rx = x; pad.thumb_ry = y;
++        } else {
++          pad.thumb_lx = x; pad.thumb_ly = y;
++        }
+         break;
+       }
+       case Control::kThrottle:
+@@ -270,8 +427,13 @@ rex::input::X_INPUT_GAMEPAD TouchPad::State() const {
+       case Control::kStart:
+         buttons |= rex::input::X_INPUT_GAMEPAD_START;
+         break;
+-      case Control::kNone:
+-        break;
++      case Control::kUp: buttons |= rex::input::X_INPUT_GAMEPAD_DPAD_UP; break;
++      case Control::kDown: buttons |= rex::input::X_INPUT_GAMEPAD_DPAD_DOWN; break;
++      case Control::kLeft: buttons |= rex::input::X_INPUT_GAMEPAD_DPAD_LEFT; break;
++      case Control::kRight: buttons |= rex::input::X_INPUT_GAMEPAD_DPAD_RIGHT; break;
++      case Control::kL3: buttons |= rex::input::X_INPUT_GAMEPAD_LEFT_THUMB; break;
++      case Control::kR3: buttons |= rex::input::X_INPUT_GAMEPAD_RIGHT_THUMB; break;
++      default: break;
+     }
+   }
+   pad.buttons = buttons;
+@@ -281,36 +443,37 @@ rex::input::X_INPUT_GAMEPAD TouchPad::State() const {
+ std::vector<TouchPad::Shape> TouchPad::Shapes(float width, float height) const {
+   std::vector<Shape> shapes;
+   std::lock_guard lock(mutex_);
+-  for (const Layout& control : Controls()) {
++  auto append = [&](const Layout& row) {
+     Shape shape;
+-    Place(control, width, height, shape.x, shape.y);
+-    shape.radius = control.radius * height;
+-    shape.label = control.label;
+-    for (const auto& [id, finger] : fingers_) {
+-      shape.pressed |= finger.control == control.control;
+-    }
+-    shapes.push_back(std::move(shape));
+-  }
+-  // The stick where the finger holds it, or its resting place.
+-  Shape stick;
+-  stick.stick = true;
+-  Place({Control::kStick, "", 0.16f, 0.70f, kStickTravel}, width, height, stick.x, stick.y);
+-  stick.radius = kStickTravel * height;
+-  stick.stick_x = stick.x;
+-  stick.stick_y = stick.y;
+-  for (const auto& [id, finger] : fingers_) {
+-    if (finger.control == Control::kStick) {
+-      stick.pressed = true;
+-      stick.x = finger.origin_x;
+-      stick.y = finger.origin_y;
+-      const float dx = finger.x - finger.origin_x, dy = finger.y - finger.origin_y;
+-      const float length = std::sqrt(dx * dx + dy * dy);
+-      const float scale = length > stick.radius ? stick.radius / length : 1.0f;
+-      stick.stick_x = stick.x + dx * scale;
+-      stick.stick_y = stick.y + dy * scale;
++    Place(row, width, height, shape.x, shape.y);
++    shape.radius = row.radius * height;
++    shape.label = row.control == Control::kSave && save_failed_ ? "RETRY" : row.label;
++    shape.stick = row.control == Control::kStick || row.control == Control::kRightStick;
++    shape.stick_x = shape.x;
++    shape.stick_y = shape.y;
++    shape.pressed = editing_ && (row.control == selected_ || row.control == Control::kEdit);
++    bool active = false;
++    if (!editing_) {
++      for (const auto& [id, finger] : fingers_) {
++        if (finger.control != row.control) continue;
++        active = shape.pressed = true;
++        if (shape.stick) {
++          shape.x = finger.origin_x;
++          shape.y = finger.origin_y;
++          const float dx = finger.x - finger.origin_x, dy = finger.y - finger.origin_y;
++          const float len = std::hypot(dx, dy);
++          const float scale = len > shape.radius ? shape.radius / len : 1.0f;
++          shape.stick_x = shape.x + dx * scale;
++          shape.stick_y = shape.y + dy * scale;
++        }
++      }
+     }
+-  }
+-  shapes.push_back(std::move(stick));
++    if (row.control != Control::kRightStick || editing_ || active)
++      shapes.push_back(std::move(shape));
++  };
++  for (const auto& row : controls_) append(row);
++  for (const auto& row : EditorControls())
++    if (editing_ || row.control == Control::kEdit) append(row);
+   return shapes;
+ }
+ 
+diff --git a/src/ui/touch_pad.h b/src/ui/touch_pad.h
+index 0ca9db6..6ef10c4 100644
+--- a/src/ui/touch_pad.h
++++ b/src/ui/touch_pad.h
+@@ -9,10 +9,12 @@
+ 
+ #include <chrono>
+ #include <cstdint>
++#include <filesystem>
+ #include <functional>
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -42,6 +44,7 @@ class TouchPad final : public rex::ui::WindowInputListener {
+   void SetChangedCallback(std::function<void()> callback);
+   // While the host menus are open they take the touches (as mouse clicks).
+   void SetSuspended(bool suspended);
++  void SetLayoutPath(std::filesystem::path path);
+ 
+   void OnTouchEvent(rex::ui::TouchEvent& e) override;
+ 
+@@ -52,7 +55,7 @@ class TouchPad final : public rex::ui::WindowInputListener {
+  private:
+   enum class Control : uint8_t {
+     kNone,
+-    kStick,
++    kStick, kRightStick,
+     kThrottle,
+     kBrake,
+     kA,
+@@ -62,7 +65,8 @@ class TouchPad final : public rex::ui::WindowInputListener {
+     kLeftBumper,
+     kRightBumper,
+     kBack,
+-    kStart,
++    kStart, kL3, kR3, kUp, kDown, kLeft, kRight,
++    kEdit, kSmaller, kLarger, kReset, kSave,
+   };
+   struct Finger {
+     Control control = Control::kNone;
+@@ -76,7 +80,18 @@ class TouchPad final : public rex::ui::WindowInputListener {
+     float radius;  // fraction of the window height
+   };
+ 
+-  static const std::vector<Layout>& Controls();
++  static const std::vector<Layout>& Defaults();
++  static const std::vector<Layout>& EditorControls();
++  bool SaveLayout() const;
++  void EditorDown(Control control, uint32_t id);
++  Layout* Find(Control control);
++  void Clamp(Layout& layout) const;
++  std::vector<Layout> controls_ = Defaults();
++  std::filesystem::path layout_path_;
++  bool editing_ = false;
++  bool save_failed_ = false;
++  Control selected_ = Control::kNone;
++  std::optional<uint32_t> drag_;
+   // A control's centre in window pixels, inside the safe area.
+   void Place(const Layout& control, float width, float height, float& x, float& y) const;
+   Control Hit(float x, float y, float width, float height) const;

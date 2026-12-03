@@ -1,0 +1,8 @@
+*.ipa
+*.iso
+*.xex
+*.apk
+*.o
+.local/
+out/
+build/
